@@ -36,10 +36,12 @@ import {
 import ClientCombobox, { ClientOption } from '@/components/documents/ClientCombobox'
 import DocumentHistoryDialog from '@/components/documents/DocumentHistoryDialog'
 import WorkOrderDocument, {
+  DimOverlay,
   Pin,
   WorkOrderCheck,
   WorkOrderData,
   WorkOrderDimension,
+  WorkOrderDimLine,
   WorkOrderMaterial,
   WorkOrderOrientation,
   WorkOrderSection,
@@ -77,6 +79,65 @@ function todayDotted(): string {
 
 function safeFilePart(value: string, fallback: string) {
   return (value || fallback).replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '').trim() || fallback
+}
+
+/**
+ * 손그림 사진 → 도면풍 변환.
+ * Otsu 자동 임계값으로 배경(종이·그림자)을 날리고 선만 또렷한 흑백 라인아트로 만든다.
+ * 외부 서비스 없이 브라우저 캔버스만 사용 — 오프라인에서도 동작.
+ */
+async function sketchToDrawing(dataUrl: string): Promise<string> {
+  const img = new Image()
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve()
+    img.onerror = () => reject(new Error('이미지 로드 실패'))
+    img.src = dataUrl
+  })
+  const canvas = document.createElement('canvas')
+  canvas.width = img.naturalWidth
+  canvas.height = img.naturalHeight
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('캔버스 생성 실패')
+  ctx.drawImage(img, 0, 0)
+  const im = ctx.getImageData(0, 0, canvas.width, canvas.height)
+  const px = im.data
+
+  // 1) 휘도 + 히스토그램
+  const n = px.length / 4
+  const lum = new Uint8Array(n)
+  const hist = new Array<number>(256).fill(0)
+  for (let i = 0; i < n; i++) {
+    const l = Math.round(0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2])
+    lum[i] = l
+    hist[l]++
+  }
+  // 2) Otsu 임계값
+  let sum = 0
+  for (let t = 0; t < 256; t++) sum += t * hist[t]
+  let sumB = 0, wB = 0, maxVar = 0, otsu = 127
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]
+    if (wB === 0) continue
+    const wF = n - wB
+    if (wF === 0) break
+    sumB += t * hist[t]
+    const mB = sumB / wB
+    const mF = (sum - sumB) / wF
+    const v = wB * wF * (mB - mF) * (mB - mF)
+    if (v > maxVar) { maxVar = v; otsu = t }
+  }
+  // 3) 부드러운 임계 적용 — 임계값 주변만 그라데이션(안티앨리어싱 유지), 선은 진하게
+  const soft = 14
+  const lo = otsu - soft
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, Math.min(255, Math.round(((lum[i] - lo) / (soft * 2)) * 255)))
+    px[i * 4] = v
+    px[i * 4 + 1] = v
+    px[i * 4 + 2] = v
+    px[i * 4 + 3] = 255
+  }
+  ctx.putImageData(im, 0, 0)
+  return canvas.toDataURL('image/jpeg', 0.92)
 }
 
 /** 업로드 이미지 축소 → JPEG data URL */
@@ -128,6 +189,57 @@ const DEFAULT_DATA: WorkOrderData = {
   checklist: DEFAULT_CHECKLIST.map((c) => ({ ...c })),
 }
 
+/** 작성 폼용 도면 이미지 — 클릭으로 핀/치수선 편집, 표시 크기를 재서 오버레이를 얹는다 */
+function FormSectionImage({
+  sec,
+  onImageClick,
+  onPinClick,
+  onDimLabelClick,
+  pendingDot,
+}: {
+  sec: WorkOrderSection
+  onImageClick: (e: React.MouseEvent<HTMLImageElement>) => void
+  onPinClick: (n: number) => void
+  onDimLabelClick: (idx: number) => void
+  pendingDot: { x: number; y: number } | null
+}) {
+  const imgRef = useRef<HTMLImageElement>(null)
+  const [box, setBox] = useState({ w: 0, h: 0 })
+  const measure = () => {
+    const el = imgRef.current
+    if (el && el.offsetWidth) setBox({ w: el.offsetWidth, h: el.offsetHeight })
+  }
+  useEffect(() => {
+    measure()
+    const el = imgRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sec.imageUrl])
+  return (
+    <div className="relative inline-block max-w-full border border-slate-200">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img ref={imgRef} src={sec.imageUrl} alt={sec.title} onLoad={measure}
+        className="block max-w-full max-h-64 cursor-crosshair" onClick={onImageClick} />
+      <DimOverlay boxW={box.w} boxH={box.h} dimLines={sec.dimLines ?? []} onLabelClick={onDimLabelClick} />
+      {pendingDot && (
+        <span className="absolute w-2 h-2 rounded-full bg-red-500 ring-2 ring-red-200 -translate-x-1/2 -translate-y-1/2 pointer-events-none"
+          style={{ left: `${pendingDot.x}%`, top: `${pendingDot.y}%`, zIndex: 7 }} />
+      )}
+      {sec.markers.map((m) => (
+        <button key={m.n} type="button" title={`핀 ${m.n} 삭제`}
+          onClick={(e) => { e.stopPropagation(); onPinClick(m.n) }}
+          className="absolute -translate-x-1/2 -translate-y-1/2 hover:scale-125 transition-transform"
+          style={{ left: `${m.x}%`, top: `${m.y}%`, zIndex: 5 }}>
+          <Pin n={m.n} />
+        </button>
+      ))}
+    </div>
+  )
+}
+
 export default function WorkOrderForm() {
   const router = useRouter()
   const sp = useSearchParams()
@@ -147,6 +259,9 @@ export default function WorkOrderForm() {
   const [savedFlash, setSavedFlash] = useState(false)
   const [copyImgState, setCopyImgState] = useState<'idle' | 'copying' | 'done'>('idle')
   const [uploadingImg, setUploadingImg] = useState(false)
+  const [annotateMode, setAnnotateMode] = useState<'pin' | 'dim'>('pin')
+  const [pendingDim, setPendingDim] = useState<{ si: number; x: number; y: number } | null>(null)
+  const [sketching, setSketching] = useState(false)
   const sectionFileRef = useRef<HTMLInputElement>(null)
   const materialFileRef = useRef<HTMLInputElement>(null)
   const sectionTargetRef = useRef(0)
@@ -234,6 +349,26 @@ export default function WorkOrderForm() {
     const rect = e.currentTarget.getBoundingClientRect()
     const x = Math.round(((e.clientX - rect.left) / rect.width) * 1000) / 10
     const y = Math.round(((e.clientY - rect.top) / rect.height) * 1000) / 10
+
+    if (annotateMode === 'dim') {
+      // 두 점 클릭 → 치수선 (스캔 양식의 빨간 화살표)
+      if (!pendingDim || pendingDim.si !== sectionIdx) {
+        setPendingDim({ si: sectionIdx, x, y })
+        return
+      }
+      const label = window.prompt('치수를 입력하세요 (예: 42cm)', '')
+      setPendingDim(null)
+      if (!label || !label.trim()) return
+      const line: WorkOrderDimLine = { x1: pendingDim.x, y1: pendingDim.y, x2: x, y2: y, label: label.trim() }
+      setData((s) => ({
+        ...s,
+        sections: s.sections.map((sec, i) =>
+          i === sectionIdx ? { ...sec, dimLines: [...(sec.dimLines ?? []), line] } : sec,
+        ),
+      }))
+      return
+    }
+
     setData((s) => {
       const n = nextPinNumber(s)
       const sections = s.sections.map((sec, i) =>
@@ -242,6 +377,45 @@ export default function WorkOrderForm() {
       const dimensions = [...s.dimensions, { n, part: '', value: '', note: '' }]
       return { ...s, sections, dimensions }
     })
+  }
+
+  const removeDimLine = (sectionIdx: number, idx: number) => {
+    const line = (data.sections[sectionIdx]?.dimLines ?? [])[idx]
+    if (!line || !confirm(`치수선 "${line.label}" 을 삭제할까요?`)) return
+    setData((s) => ({
+      ...s,
+      sections: s.sections.map((sec, i) =>
+        i === sectionIdx ? { ...sec, dimLines: (sec.dimLines ?? []).filter((_, j) => j !== idx) } : sec,
+      ),
+    }))
+  }
+
+  // 손그림 → 도면풍 변환 / 원본 복원
+  const handleSketchify = async (sectionIdx: number) => {
+    const sec = data.sections[sectionIdx]
+    if (!sec?.imageUrl) return
+    setSketching(true)
+    try {
+      const raw = sec.rawUrl ?? sec.imageUrl
+      const converted = await sketchToDrawing(raw)
+      setData((s) => ({
+        ...s,
+        sections: s.sections.map((x, i) => (i === sectionIdx ? { ...x, imageUrl: converted, rawUrl: raw } : x)),
+      }))
+    } catch (e) {
+      alert('도면 변환 실패: ' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setSketching(false)
+    }
+  }
+
+  const handleRestoreRaw = (sectionIdx: number) => {
+    setData((s) => ({
+      ...s,
+      sections: s.sections.map((x, i) =>
+        i === sectionIdx && x.rawUrl ? { ...x, imageUrl: x.rawUrl, rawUrl: undefined } : x,
+      ),
+    }))
   }
 
   const removePin = (n: number) => {
@@ -376,7 +550,7 @@ export default function WorkOrderForm() {
     try {
       // data: URL 이미지 → 스토리지 업로드 후 공개 URL 로 치환
       const sections = await Promise.all(
-        data.sections.map(async (sec, i) => ({
+        data.sections.map(async ({ rawUrl: _raw, ...sec }, i) => ({
           ...sec,
           imageUrl: sec.imageUrl ? await uploadPhoto(sec.imageUrl, `${filenameBase}_도면${i + 1}.jpg`) : '',
         })),
@@ -640,9 +814,26 @@ export default function WorkOrderForm() {
           {/* ── 도면/사진 ── */}
           <Card className="border-orange-200">
             <CardHeader className="pb-2">
-              <CardTitle className="text-sm">
-                도면 / 사진
-                <span className="text-xs font-normal text-slate-400 ml-2">이미지를 클릭하면 번호 핀 + 치수 행이 추가됩니다. 핀 클릭 = 삭제</span>
+              <CardTitle className="text-sm flex items-center justify-between flex-wrap gap-1">
+                <span>도면 / 사진</span>
+                <span className="flex gap-1">
+                  {([['pin', '📍 핀+치수표'], ['dim', '📏 치수선 그리기']] as const).map(([v, label]) => (
+                    <button key={v} type="button"
+                      onClick={() => { setAnnotateMode(v); setPendingDim(null) }}
+                      className={`px-2 py-0.5 text-[11px] font-semibold rounded border transition ${
+                        annotateMode === v ? 'border-orange-400 bg-orange-50 text-orange-700' : 'border-slate-200 bg-white text-slate-500'
+                      }`}>
+                      {label}
+                    </button>
+                  ))}
+                </span>
+                <span className="w-full text-[11px] font-normal text-slate-400">
+                  {annotateMode === 'pin'
+                    ? '이미지를 클릭하면 번호 핀 + 치수표 행이 추가됩니다. 핀 클릭 = 삭제'
+                    : pendingDim
+                      ? '끝점을 클릭하세요 — 치수를 입력하면 화살표 치수선이 그려집니다'
+                      : '시작점 → 끝점 두 번 클릭으로 도면 위에 화살표 치수선을 그립니다. 치수 라벨 클릭 = 삭제'}
+                </span>
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -675,19 +866,28 @@ export default function WorkOrderForm() {
                     ))}
                   </div>
                   {sec.imageUrl && (
-                    <div className="relative inline-block max-w-full border border-slate-200">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={sec.imageUrl} alt={sec.title} className="block max-w-full max-h-64 cursor-crosshair"
-                        onClick={(e) => handleImageClick(si, e)} />
-                      {sec.markers.map((m) => (
-                        <button key={m.n} type="button" title={`핀 ${m.n} 삭제`}
-                          onClick={(e) => { e.stopPropagation(); removePin(m.n) }}
-                          className="absolute -translate-x-1/2 -translate-y-1/2 hover:scale-125 transition-transform"
-                          style={{ left: `${m.x}%`, top: `${m.y}%` }}>
-                          <Pin n={m.n} />
-                        </button>
-                      ))}
-                    </div>
+                    <>
+                      <FormSectionImage
+                        sec={sec}
+                        onImageClick={(e) => handleImageClick(si, e)}
+                        onPinClick={removePin}
+                        onDimLabelClick={(idx) => removeDimLine(si, idx)}
+                        pendingDot={pendingDim?.si === si ? { x: pendingDim.x, y: pendingDim.y } : null}
+                      />
+                      <div className="flex gap-1">
+                        <Button type="button" variant="outline" size="sm" className="h-7 gap-1 text-[11px]"
+                          onClick={() => handleSketchify(si)} disabled={sketching}
+                          title="손그림 사진의 배경을 지우고 선만 또렷한 도면풍으로 변환">
+                          {sketching ? <Loader2 className="w-3 h-3 animate-spin" /> : '✏️'} 도면풍 변환
+                        </Button>
+                        {sec.rawUrl && (
+                          <Button type="button" variant="outline" size="sm" className="h-7 text-[11px]"
+                            onClick={() => handleRestoreRaw(si)}>
+                            원본으로
+                          </Button>
+                        )}
+                      </div>
+                    </>
                   )}
                   <Input className="h-8 text-xs" value={sec.note} placeholder="섹션 메모 (예: 앞면 나염 들어감)"
                     onChange={(e) => setData((s) => ({ ...s, sections: s.sections.map((x, j) => j === si ? { ...x, note: e.target.value } : x) }))} />

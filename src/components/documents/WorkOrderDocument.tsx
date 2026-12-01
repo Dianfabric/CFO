@@ -1,5 +1,7 @@
 'use client'
 
+import { useCallback, useEffect, useRef, useState } from 'react'
+
 /**
  * 작업의뢰서 — 외주 제작(쿠션·가방·커튼 등) 의뢰용 사양서 (대표 지시 2026-12-01)
  *
@@ -21,11 +23,23 @@ export interface WorkOrderMarker {
   y: number
 }
 
+/** 도면 위 치수선 — 이미지 기준 % 좌표 두 점 + 라벨 (스캔 양식의 빨간 화살표 치수) */
+export interface WorkOrderDimLine {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+  label: string
+}
+
 export interface WorkOrderSection {
   title: string
   imageUrl: string
   markers: WorkOrderMarker[]
+  dimLines?: WorkOrderDimLine[]
   note: string
+  /** 도면풍 변환 전 원본 (작성 중에만 사용 — 저장 시 제거) */
+  rawUrl?: string
 }
 
 export interface WorkOrderDimension {
@@ -98,6 +112,125 @@ const headValue: React.CSSProperties = {
   color: INK,
   textAlign: 'center',
   verticalAlign: 'middle',
+}
+
+/**
+ * 치수선 오버레이 — px 좌표로 화살표 선 + 라벨 렌더 (html2canvas 호환: marker 미사용, 선분으로 화살촉)
+ * boxW/boxH 는 이미지의 실제 표시 크기. 작성 폼과 문서 렌더 공용.
+ */
+export function DimOverlay({
+  boxW,
+  boxH,
+  dimLines,
+  onLabelClick,
+}: {
+  boxW: number
+  boxH: number
+  dimLines: WorkOrderDimLine[]
+  onLabelClick?: (idx: number) => void
+}) {
+  if (!boxW || !boxH || dimLines.length === 0) return null
+  const AR = 7 // 화살촉 길이(px)
+  const lines = dimLines.map((d) => {
+    const x1 = (d.x1 / 100) * boxW
+    const y1 = (d.y1 / 100) * boxH
+    const x2 = (d.x2 / 100) * boxW
+    const y2 = (d.y2 / 100) * boxH
+    const ang = Math.atan2(y2 - y1, x2 - x1)
+    const head = (x: number, y: number, dir: number) => [
+      { x2: x + AR * Math.cos(dir + 0.45), y2: y + AR * Math.sin(dir + 0.45) },
+      { x2: x + AR * Math.cos(dir - 0.45), y2: y + AR * Math.sin(dir - 0.45) },
+    ]
+    return {
+      x1, y1, x2, y2,
+      heads: [...head(x1, y1, ang).map((h) => ({ x1, y1, ...h })), ...head(x2, y2, ang + Math.PI).map((h) => ({ x1: x2, y1: y2, ...h }))],
+      mx: (x1 + x2) / 2,
+      my: (y1 + y2) / 2,
+      label: d.label,
+    }
+  })
+  return (
+    <>
+      <svg
+        width={boxW}
+        height={boxH}
+        style={{ position: 'absolute', left: 0, top: 0, pointerEvents: 'none', zIndex: 4 }}
+      >
+        {lines.map((l, i) => (
+          <g key={i} stroke={RED} strokeWidth={1.6} strokeLinecap="round">
+            <line x1={l.x1} y1={l.y1} x2={l.x2} y2={l.y2} />
+            {l.heads.map((h, j) => (
+              <line key={j} x1={h.x1} y1={h.y1} x2={h.x2} y2={h.y2} />
+            ))}
+          </g>
+        ))}
+      </svg>
+      {lines.map((l, i) => (
+        <span
+          key={i}
+          onClick={onLabelClick ? (e) => { e.stopPropagation(); onLabelClick(i) } : undefined}
+          style={{
+            position: 'absolute',
+            left: l.mx,
+            top: l.my,
+            transform: 'translate(-50%, -50%)',
+            background: 'rgba(255,255,255,0.92)',
+            color: RED,
+            fontSize: 11,
+            fontWeight: 700,
+            lineHeight: 1.2,
+            padding: '0 3px',
+            whiteSpace: 'nowrap',
+            zIndex: 6,
+            fontFamily: FONT_FAMILY,
+            cursor: onLabelClick ? 'pointer' : undefined,
+          }}
+          title={onLabelClick ? '클릭하여 삭제' : undefined}
+        >
+          {l.label}
+        </span>
+      ))}
+    </>
+  )
+}
+
+/** 표시 크기를 측정해 핀·치수선 오버레이를 얹은 도면 이미지 (문서 렌더용, 비인터랙티브) */
+function SectionImage({ sec, maxH }: { sec: WorkOrderSection; maxH: number }) {
+  const imgRef = useRef<HTMLImageElement>(null)
+  const [box, setBox] = useState({ w: 0, h: 0 })
+  const measure = useCallback(() => {
+    const el = imgRef.current
+    if (el && el.offsetWidth) setBox({ w: el.offsetWidth, h: el.offsetHeight })
+  }, [])
+  useEffect(() => {
+    measure()
+    const el = imgRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [measure, sec.imageUrl])
+  return (
+    <div style={{ position: 'relative', display: 'inline-block', maxWidth: '100%', border: '1px solid #e2e2e2' }}>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        ref={imgRef}
+        src={sec.imageUrl}
+        alt={sec.title}
+        onLoad={measure}
+        style={{ display: 'block', maxWidth: '100%', maxHeight: maxH, objectFit: 'contain' }}
+      />
+      <DimOverlay boxW={box.w} boxH={box.h} dimLines={sec.dimLines ?? []} />
+      {sec.markers.map((m) => (
+        <span
+          key={m.n}
+          style={{ position: 'absolute', left: `${m.x}%`, top: `${m.y}%`, transform: 'translate(-50%, -50%)', zIndex: 5 }}
+        >
+          <Pin n={m.n} />
+        </span>
+      ))}
+    </div>
+  )
 }
 
 export function Pin({ n, size = 18 }: { n: number; size?: number }) {
@@ -223,30 +356,7 @@ export default function WorkOrderDocument({ data, documentNumber, company }: Pro
             {sections.map((sec, si) => (
               <div key={si}>
                 <div style={{ fontSize: 13, fontWeight: 700, color: INK, marginBottom: 5 }}>✱ {sec.title || `도면 ${si + 1}`}</div>
-                {sec.imageUrl && (
-                  <div style={{ position: 'relative', display: 'inline-block', maxWidth: '100%', border: '1px solid #e2e2e2' }}>
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={sec.imageUrl}
-                      alt={sec.title}
-                      style={{ display: 'block', maxWidth: '100%', maxHeight: imgMaxH, objectFit: 'contain' }}
-                    />
-                    {sec.markers.map((m) => (
-                      <span
-                        key={m.n}
-                        style={{
-                          position: 'absolute',
-                          left: `${m.x}%`,
-                          top: `${m.y}%`,
-                          transform: 'translate(-50%, -50%)',
-                          zIndex: 5,
-                        }}
-                      >
-                        <Pin n={m.n} />
-                      </span>
-                    ))}
-                  </div>
-                )}
+                {sec.imageUrl && <SectionImage sec={sec} maxH={imgMaxH} />}
                 {sec.note && (
                   <div style={{ fontSize: 11.5, color: '#555', marginTop: 4, whiteSpace: 'pre-wrap', lineHeight: 1.5 }}>{sec.note}</div>
                 )}
