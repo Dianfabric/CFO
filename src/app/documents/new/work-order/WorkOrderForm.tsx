@@ -82,8 +82,11 @@ function safeFilePart(value: string, fallback: string) {
 }
 
 /**
- * 손그림 사진 → 도면풍 변환.
- * Otsu 자동 임계값으로 배경(종이·그림자)을 날리고 선만 또렷한 흑백 라인아트로 만든다.
+ * 손그림 사진 → 도면풍 변환 (문서 스캐너 방식).
+ * 책상 등 배경과 함께 찍힌 사진에서:
+ *  1) 종이 검출 — 가장 큰 밝은 영역(Otsu)을 찾아 구멍(그린 선)을 메워 종이 마스크·범위 산출
+ *  2) 배경 크롭 — 종이 바깥은 잘라내고 남은 모서리는 흰색 처리
+ *  3) 국소 적응 임계값 — 주변 평균 대비 어두운 픽셀만 선으로 (조명·그림자 기울어도 동작)
  * 외부 서비스 없이 브라우저 캔버스만 사용 — 오프라인에서도 동작.
  */
 async function sketchToDrawing(dataUrl: string): Promise<string> {
@@ -93,32 +96,37 @@ async function sketchToDrawing(dataUrl: string): Promise<string> {
     img.onerror = () => reject(new Error('이미지 로드 실패'))
     img.src = dataUrl
   })
-  const canvas = document.createElement('canvas')
-  canvas.width = img.naturalWidth
-  canvas.height = img.naturalHeight
-  const ctx = canvas.getContext('2d')
-  if (!ctx) throw new Error('캔버스 생성 실패')
-  ctx.drawImage(img, 0, 0)
-  const im = ctx.getImageData(0, 0, canvas.width, canvas.height)
-  const px = im.data
 
-  // 1) 휘도 + 히스토그램
-  const n = px.length / 4
-  const lum = new Uint8Array(n)
+  const luminanceOf = (d: Uint8ClampedArray, i: number) =>
+    0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2]
+
+  // ── 1) 저해상 분석: 종이(가장 큰 밝은 덩어리) 찾기 ───────────────
+  const AW = 480
+  const aScale = Math.min(1, AW / Math.max(img.naturalWidth, img.naturalHeight))
+  const aw = Math.max(1, Math.round(img.naturalWidth * aScale))
+  const ah = Math.max(1, Math.round(img.naturalHeight * aScale))
+  const ac = document.createElement('canvas')
+  ac.width = aw; ac.height = ah
+  const actx = ac.getContext('2d')
+  if (!actx) throw new Error('캔버스 생성 실패')
+  actx.drawImage(img, 0, 0, aw, ah)
+  const ad = actx.getImageData(0, 0, aw, ah).data
+  const an = aw * ah
+  const alum = new Uint8Array(an)
   const hist = new Array<number>(256).fill(0)
-  for (let i = 0; i < n; i++) {
-    const l = Math.round(0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2])
-    lum[i] = l
+  for (let i = 0; i < an; i++) {
+    const l = Math.round(luminanceOf(ad, i))
+    alum[i] = l
     hist[l]++
   }
-  // 2) Otsu 임계값
+  // Otsu
   let sum = 0
   for (let t = 0; t < 256; t++) sum += t * hist[t]
   let sumB = 0, wB = 0, maxVar = 0, otsu = 127
   for (let t = 0; t < 256; t++) {
     wB += hist[t]
     if (wB === 0) continue
-    const wF = n - wB
+    const wF = an - wB
     if (wF === 0) break
     sumB += t * hist[t]
     const mB = sumB / wB
@@ -126,18 +134,126 @@ async function sketchToDrawing(dataUrl: string): Promise<string> {
     const v = wB * wF * (mB - mF) * (mB - mF)
     if (v > maxVar) { maxVar = v; otsu = t }
   }
-  // 3) 부드러운 임계 적용 — 임계값 주변만 그라데이션(안티앨리어싱 유지), 선은 진하게
-  const soft = 14
-  const lo = otsu - soft
-  for (let i = 0; i < n; i++) {
-    const v = Math.max(0, Math.min(255, Math.round(((lum[i] - lo) / (soft * 2)) * 255)))
-    px[i * 4] = v
-    px[i * 4 + 1] = v
-    px[i * 4 + 2] = v
-    px[i * 4 + 3] = 255
+
+  // 밝은 픽셀 중 가장 큰 연결 영역 = 종이 (BFS 라벨링)
+  const bright = new Uint8Array(an)
+  for (let i = 0; i < an; i++) bright[i] = alum[i] >= otsu ? 1 : 0
+  const label = new Int32Array(an).fill(-1)
+  let bestLabel = -1, bestSize = 0, nextLabel = 0
+  const queue = new Int32Array(an)
+  for (let s = 0; s < an; s++) {
+    if (!bright[s] || label[s] !== -1) continue
+    let head = 0, tail = 0, size = 0
+    queue[tail++] = s
+    label[s] = nextLabel
+    while (head < tail) {
+      const p = queue[head++]
+      size++
+      const px0 = p % aw, py0 = (p / aw) | 0
+      if (px0 > 0 && bright[p - 1] && label[p - 1] === -1) { label[p - 1] = nextLabel; queue[tail++] = p - 1 }
+      if (px0 < aw - 1 && bright[p + 1] && label[p + 1] === -1) { label[p + 1] = nextLabel; queue[tail++] = p + 1 }
+      if (py0 > 0 && bright[p - aw] && label[p - aw] === -1) { label[p - aw] = nextLabel; queue[tail++] = p - aw }
+      if (py0 < ah - 1 && bright[p + aw] && label[p + aw] === -1) { label[p + aw] = nextLabel; queue[tail++] = p + aw }
+    }
+    if (size > bestSize) { bestSize = size; bestLabel = nextLabel }
+    nextLabel++
   }
-  ctx.putImageData(im, 0, 0)
-  return canvas.toDataURL('image/jpeg', 0.92)
+
+  // 종이 마스크 (최대 영역) + 구멍 메움: 바깥에서 flood-fill 되지 않는 비종이 = 선 → 종이로 편입
+  const paper = new Uint8Array(an)
+  const usePaper = bestLabel >= 0 && bestSize >= an * 0.12 // 종이가 너무 작으면 전체 사용
+  if (usePaper) {
+    for (let i = 0; i < an; i++) paper[i] = label[i] === bestLabel ? 1 : 0
+    const outside = new Uint8Array(an)
+    let head = 0, tail = 0
+    const pushIf = (p: number) => { if (!paper[p] && !outside[p]) { outside[p] = 1; queue[tail++] = p } }
+    for (let x0 = 0; x0 < aw; x0++) { pushIf(x0); pushIf((ah - 1) * aw + x0) }
+    for (let y0 = 0; y0 < ah; y0++) { pushIf(y0 * aw); pushIf(y0 * aw + aw - 1) }
+    while (head < tail) {
+      const p = queue[head++]
+      const px0 = p % aw, py0 = (p / aw) | 0
+      if (px0 > 0) pushIf(p - 1)
+      if (px0 < aw - 1) pushIf(p + 1)
+      if (py0 > 0) pushIf(p - aw)
+      if (py0 < ah - 1) pushIf(p + aw)
+    }
+    for (let i = 0; i < an; i++) if (!paper[i] && !outside[i]) paper[i] = 1 // 구멍(그린 선) 메움
+  } else {
+    paper.fill(1)
+  }
+
+  // 종이 범위(bbox) + 소폭 여유
+  let bx0 = aw, by0 = ah, bx1 = 0, by1 = 0
+  for (let i = 0; i < an; i++) {
+    if (!paper[i]) continue
+    const x0 = i % aw, y0 = (i / aw) | 0
+    if (x0 < bx0) bx0 = x0
+    if (x0 > bx1) bx1 = x0
+    if (y0 < by0) by0 = y0
+    if (y0 > by1) by1 = y0
+  }
+  const mar = Math.round(Math.max(aw, ah) * 0.01)
+  bx0 = Math.max(0, bx0 - mar); by0 = Math.max(0, by0 - mar)
+  bx1 = Math.min(aw - 1, bx1 + mar); by1 = Math.min(ah - 1, by1 + mar)
+
+  // ── 2) 종이 범위를 원본 해상도로 크롭 (최대 1600px) ───────────────
+  const sx = Math.round(bx0 / aScale), sy = Math.round(by0 / aScale)
+  const sw = Math.max(1, Math.round((bx1 - bx0 + 1) / aScale))
+  const sh = Math.max(1, Math.round((by1 - by0 + 1) / aScale))
+  const outScale = Math.min(1, 1600 / Math.max(sw, sh))
+  const ow = Math.max(1, Math.round(sw * outScale))
+  const oh = Math.max(1, Math.round(sh * outScale))
+  const oc = document.createElement('canvas')
+  oc.width = ow; oc.height = oh
+  const octx = oc.getContext('2d')
+  if (!octx) throw new Error('캔버스 생성 실패')
+  octx.drawImage(img, sx, sy, sw, sh, 0, 0, ow, oh)
+  const oim = octx.getImageData(0, 0, ow, oh)
+  const od = oim.data
+  const on = ow * oh
+  const olum = new Float32Array(on)
+  for (let i = 0; i < on; i++) olum[i] = luminanceOf(od, i)
+
+  // 적분 영상 → 국소 평균 (그림자·조명 기울기 보정)
+  const integ = new Float64Array((ow + 1) * (oh + 1))
+  for (let y0 = 0; y0 < oh; y0++) {
+    let row = 0
+    for (let x0 = 0; x0 < ow; x0++) {
+      row += olum[y0 * ow + x0]
+      integ[(y0 + 1) * (ow + 1) + (x0 + 1)] = integ[y0 * (ow + 1) + (x0 + 1)] + row
+    }
+  }
+  const win = Math.max(16, Math.round(Math.max(ow, oh) / 14))
+  const C = 11      // 평균보다 이만큼 어두우면 선
+  const soft = 9    // 안티앨리어싱 폭
+
+  // ── 3) 종이 밖=흰색, 안=국소 적응 임계값 ─────────────────────────
+  for (let y0 = 0; y0 < oh; y0++) {
+    for (let x0 = 0; x0 < ow; x0++) {
+      const i = y0 * ow + x0
+      // 이 픽셀이 종이 마스크 안인지 (분석 좌표로 환산)
+      const axp = Math.min(aw - 1, Math.max(0, Math.round((sx + x0 / outScale) * aScale)))
+      const ayp = Math.min(ah - 1, Math.max(0, Math.round((sy + y0 / outScale) * aScale)))
+      let v: number
+      if (usePaper && !paper[ayp * aw + axp]) {
+        v = 255 // 배경 → 흰색
+      } else {
+        const x1 = Math.max(0, x0 - win), x2 = Math.min(ow - 1, x0 + win)
+        const y1 = Math.max(0, y0 - win), y2 = Math.min(oh - 1, y0 + win)
+        const area = (x2 - x1 + 1) * (y2 - y1 + 1)
+        const mean =
+          (integ[(y2 + 1) * (ow + 1) + (x2 + 1)] - integ[y1 * (ow + 1) + (x2 + 1)] -
+            integ[(y2 + 1) * (ow + 1) + x1] + integ[y1 * (ow + 1) + x1]) / area
+        v = Math.max(0, Math.min(255, Math.round(((olum[i] - (mean - C)) / soft) * 255)))
+      }
+      od[i * 4] = v
+      od[i * 4 + 1] = v
+      od[i * 4 + 2] = v
+      od[i * 4 + 3] = 255
+    }
+  }
+  octx.putImageData(oim, 0, 0)
+  return oc.toDataURL('image/jpeg', 0.92)
 }
 
 /** 업로드 이미지 축소 → JPEG data URL */
@@ -394,6 +510,11 @@ export default function WorkOrderForm() {
   const handleSketchify = async (sectionIdx: number) => {
     const sec = data.sections[sectionIdx]
     if (!sec?.imageUrl) return
+    if (
+      (sec.markers.length > 0 || (sec.dimLines ?? []).length > 0) &&
+      !confirm('변환하면 배경이 잘려 나가 기존 핀·치수선 위치가 어긋날 수 있습니다.\n변환 후 핀·치수선을 다시 찍는 것을 권장합니다. 계속할까요?')
+    )
+      return
     setSketching(true)
     try {
       const raw = sec.rawUrl ?? sec.imageUrl
