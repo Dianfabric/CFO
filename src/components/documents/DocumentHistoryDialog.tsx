@@ -12,7 +12,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Search, FileText, TrendingUp, TrendingDown, CalendarOff,
-  Wallet, ClipboardCheck, PackageCheck, ListChecks, ChevronDown, ChevronRight,
+  Wallet, ClipboardCheck, PackageCheck, Scissors, ListChecks, ChevronDown, ChevronRight,
 } from 'lucide-react'
 
 interface DocFull {
@@ -35,6 +35,7 @@ const TYPE_META: Record<string, { label: string; icon: typeof FileText; color: s
   PAYMENT_REQUEST: { label: '대금 청구', icon: Wallet, color: 'text-blue-600' },
   RESULT_REPORT: { label: '결과보고', icon: ClipboardCheck, color: 'text-teal-600' },
   DELIVERY_CONFIRM: { label: '납품 확인', icon: PackageCheck, color: 'text-cyan-600' },
+  WORK_ORDER: { label: '작업 의뢰', icon: Scissors, color: 'text-orange-600' },
   PRICE_INFO: { label: '단가 안내', icon: ListChecks, color: 'text-emerald-600' },
 }
 

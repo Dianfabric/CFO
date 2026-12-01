@@ -6,6 +6,12 @@ import PriceChangeRangeTable from './PriceChangeRangeTable'
 import PriceInfoTable, { PriceInfoRow, DisplayUnit, OptionMode } from './PriceInfoTable'
 import PaymentRequestTable, { PaymentItem, VatMode } from './PaymentRequestTable'
 import DeliveryConfirmTable from './DeliveryConfirmTable'
+import WorkOrderDocument, {
+  WorkOrderData,
+  WorkOrderDimension,
+  WorkOrderMaterial,
+  WorkOrderSection,
+} from './WorkOrderDocument'
 import ResultReportDocument, { ReportPhoto } from './ResultReportDocument'
 
 export interface SavedDoc {
@@ -141,6 +147,38 @@ export default function SavedDocumentRender({ doc, profile }: Props) {
     website: profile?.website,
     logoPath: profile?.logoPath,
     sealPath: profile?.sealPath,
+  }
+
+  if (doc.type === 'WORK_ORDER') {
+    const table = (safeJSON<Record<string, unknown>>(doc.tableJson) ?? {}) as {
+      sections?: WorkOrderSection[]
+      dimensions?: WorkOrderDimension[]
+      materials?: WorkOrderMaterial[]
+    }
+    const woData: WorkOrderData = {
+      orientation: metaData.orientation === 'portrait' ? 'portrait' : 'landscape',
+      brand: (metaData.brand as string) || '디안',
+      styleNo: (metaData.styleNo as string) || '',
+      workshop: doc.recipientName,
+      requestDate: (metaData.requestDate as string) || '',
+      dueDate: (metaData.dueDate as string) || '',
+      designer: (metaData.designer as string) || '',
+      quantity: (metaData.quantity as string) || '',
+      specs: Array.isArray(metaData.specs) ? (metaData.specs as WorkOrderData['specs']) : [],
+      sections: table.sections ?? [],
+      dimensions: table.dimensions ?? [],
+      materials: table.materials ?? [],
+      totalLabel: (metaData.totalLabel as string) || '',
+      notes: doc.bodyText || '',
+      checklist: Array.isArray(metaData.checklist) ? (metaData.checklist as WorkOrderData['checklist']) : [],
+    }
+    return (
+      <WorkOrderDocument
+        data={woData}
+        documentNumber={doc.documentNumber}
+        company={{ name: profile?.name, phone: profile?.phone, email: profile?.email }}
+      />
+    )
   }
 
   if (doc.type === 'RESULT_REPORT') {

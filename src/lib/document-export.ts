@@ -109,11 +109,15 @@ export async function renderCanvas(elementId = 'document-print-area'): Promise<H
   }
 }
 
-export async function downloadPDF(filename: string, elementId = 'document-print-area') {
+export async function downloadPDF(
+  filename: string,
+  elementId = 'document-print-area',
+  orientation: 'portrait' | 'landscape' = 'portrait',
+) {
   const JsPDF = await loadJsPDF()
   const canvas = await renderCanvas(elementId)
   const img = canvas.toDataURL('image/jpeg', 0.98)
-  const pdf = new JsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
+  const pdf = new JsPDF({ orientation, unit: 'mm', format: 'a4' })
   const pageW = pdf.internal.pageSize.getWidth()
   const pageH = pdf.internal.pageSize.getHeight()
   const imgW = pageW
@@ -387,11 +391,14 @@ export async function getCanvasBlob(
 }
 
 /** PDF를 Blob으로 반환 (다운로드 없이 Drive 업로드 등에 사용) */
-export async function getPDFBlob(elementId = 'document-print-area'): Promise<Blob> {
+export async function getPDFBlob(
+  elementId = 'document-print-area',
+  orientation: 'portrait' | 'landscape' = 'portrait',
+): Promise<Blob> {
   const JsPDF = await loadJsPDF()
   const canvas = await renderCanvas(elementId)
   const img = canvas.toDataURL('image/jpeg', 0.98)
-  const pdf = new JsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
+  const pdf = new JsPDF({ orientation, unit: 'mm', format: 'a4' })
   const pageW = pdf.internal.pageSize.getWidth()
   const pageH = pdf.internal.pageSize.getHeight()
   const imgW = pageW
